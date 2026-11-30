@@ -48,15 +48,17 @@ console.log('未授权')
 {
   const dir = makeQueue('none', null)
   const { tool, panel } = await load(dir)
-  const r = await tool.execute({ command: 'id -u', description: 'x' }, {})
-  ok('工具返回 no_grant', /no_grant/.test(r.error || ''), r)
-  ok('工具 online=false', r.online === false)
+  const pending = tool.execute({ command: 'id -u', description: 'x' }, {})
   const snaps = []
   panel.data({}, (d) => snaps.push(d), { locale: 'zh-CN' })
   await new Promise((r) => setTimeout(r, 200))
   ok('面板显示未授权', snaps[0]?.state === '未授权', snaps[0]?.state)
-  ok('风险条说"无"', /风险：无/.test(snaps.at(-1)?.riskText || ''))
+  ok('面板展示待批命令', snaps.at(-1)?.pendingCommand === 'id -u', snaps.at(-1)?.pendingCommand)
   ok('没有排队请求', queued(dir) === 0, queued(dir))
+  await panel.actions.reject({}, { value: { request: snaps.at(-1).pendingId }, locale: 'zh-CN' })
+  const r = await pending
+  ok('拒绝后返回错误', /拒绝/.test(r.error || ''), r)
+  ok('工具 online=false', r.online === false)
 }
 
 console.log('单次授权')
@@ -77,10 +79,16 @@ console.log('单次授权')
 console.log('本次对话授权')
 {
   const dir = makeQueue('ttl', 'ttl')
-  const { tool } = await load(dir)
-  const hi = await tool.execute({ command: 'pm uninstall com.demo.not.here', description: 'x' }, {})
-  ok('高风险命令被拒', /高风险命令/.test(hi.error || ''), hi)
+  const { tool, panel } = await load(dir)
+  const hiPending = tool.execute({ command: 'pm uninstall com.demo.not.here', description: 'x' }, {})
+  const snaps = []
+  panel.data({}, (d) => snaps.push(d), { locale: 'zh-CN' })
+  await new Promise((r) => setTimeout(r, 100))
+  ok('高风险进入单独审批', snaps.at(-1)?.pendingRisk === '高', snaps.at(-1))
   ok('高风险命令没有进队列', fs.readdirSync(path.join(dir, 'in')).length === 0)
+  await panel.actions.reject({}, { value: { request: snaps.at(-1).pendingId }, locale: 'zh-CN' })
+  const hi = await hiPending
+  ok('拒绝后不执行', /拒绝/.test(hi.error || ''), hi)
   const lo = await tool.execute({ command: 'getprop ro.product.model', description: 'x', timeout_ms: 500 }, {})
   ok('低风险命令放行（超时而非被拒）', /超时/.test(lo.error || '') && !/高风险/.test(lo.error || ''), lo)
   ok('放行后也无残留', queued(dir) === 0, queued(dir))
@@ -108,8 +116,7 @@ console.log('风险分级')
 console.log('守护脚本')
 {
   const dir = makeQueue('daemon', null)
-  const { panel } = await load(dir)
-  panel.actions['grant-once']({}, { locale: 'zh-CN' })
+  await load(dir) // register() 启动时就会把当前守护脚本落盘
   const script = path.join(dir, 'daemon.sh')
   ok('脚本已落盘', fs.existsSync(script))
   let syntaxError = ''

@@ -1,92 +1,103 @@
 # Shell 桥（dsh-go 本地插件 local-shizuku-bridge）
 
-dsh-go 手机原生插件：借 Shizuku 给你一条 **uid=2000(shell)** 的 Android 命令通道，**只有你批准时这条通道才存在**。
+dsh-go 手机原生插件：借 Shizuku 提供 **uid=2000(shell)** 的 Android 命令通道。`adb_shell` 和官方 `mcp__phone__android_shell` **共用同一个面板审批**，不经过批准就不会执行。
 
-不是 root：读不到别的 App 私有数据（`/data/data` 会 `Permission denied`），也改不了系统分区。
+不是 root：读不到别的 App 私有数据（`/data/data`），也改不了系统分区。
 
 - 代码目录：`~/.dsh/dsh-go/plugins/local-shizuku-bridge/`
 - 安装：`dsh plugin --profile web add ~/.dsh/dsh-go/plugins/local-shizuku-bridge`
-- 装完重启一次引擎（插件代码在引擎启动时加载）
+- 装完或更新后重启一次引擎
+
+## 这次怎么用
+
+1. AI 调用 `adb_shell` 或官方 `android_shell`。
+2. 插件显示待审批命令的**原文、来源、低/中/高风险和原因**，原调用暂时等待。
+3. 打开底部「插件」→ **Shell 桥**：
+   - **仅批准此条**：只执行面板里这一条；没有通道时先启动单次通道。
+   - **对话内允许**：启动 30 分钟对话通道；低/中风险可直接执行，高风险仍会逐条问你。
+   - **拒绝**：原调用收到拒绝结果，命令不会执行。
+4. 执行结果直接返回原对话，**不需要把任何授权文字手动发到聊天里**。
+
+等待批准上限 120 秒。启动通道时 App 可能仍弹出一次系统级 Shizuku 确认：那只负责拉起守护，不是绕过面板执行业务命令。
+
+## 官方工具为什么不会再绕过
+
+插件在 DSH 的 `tools/execute` 分发层拦截 `mcp__phone__android_shell`，与 `adb_shell` 调用同一个 `executeCommand()`：
+
+- 未授权：进入面板审批，**不会调用官方工具的 `next()`**。
+- 已批准：命令走 Shell 桥队列，不触发 App 的逐条原生 shell 确认。
+- 对话授权下的高风险：仍然进入面板逐条审批。
+
+其他手机操控工具（读屏、打开应用等）不受影响。卸载本插件并重启引擎后，官方 `android_shell` 恢复原行为。
 
 ## 授权模型
 
-通道本体是停在 `/sdcard/Download/DSH-Go/shq/` 的一个 `sh` 守护，由 Shizuku 的手机 shell 拉起。
+通道本体是 `/sdcard/Download/DSH-Go/shq/` 下的 `sh` 守护，由面板批准后经 Shizuku 拉起。
 
 | 状态 | 怎么来 | 能跑几条 |
 |---|---|---|
-| 未授权（默认） | 什么都没有 | 0 —— 守护不存在，工具直接返回 `no_grant` |
-| 单次 | `sh daemon.sh once` | 1 条，跑完守护自杀 |
-| 本次对话 | `sh daemon.sh ttl <秒>` | 时间窗内不限条数，到点或写 `status/stop` 自杀 |
+| 未授权（默认） | 没有守护 | 0；命令只进入待审批，不会执行 |
+| 单次 | `sh daemon.sh once` | 1 条，跑完守护退出 |
+| 本次对话 | `sh daemon.sh ttl 1800` | 30 分钟内低/中风险；高风险仍逐条批准 |
 
-拉起守护只能走 dsh-go 的「手机操控」（App 原生确认框：允许一次 / 本轮允许 / 取消）。
-插件本身不碰手机桥，也调不动它，所以**"批准"这一步物理上落在用户手上**——插件只能写队列，写进队列也没人执行。
+面板也可直接点「启动单次 / 启动对话」先开通道。点「关闭通道」写入 `status/stop`，约 1 秒停止。
 
-想在面板里批准时，点「申请一次 / 申请对话」，插件只往输入框塞一句话，不执行任何东西。
+## 风险分级
 
-## 用法
+关键词匹配，用于提醒，不是沙箱。
 
-**面板**：底部「插件」→ **Shell 桥**（半屏浮层）
+| 等级 | 默认行为 | 例子 |
+|---|---|---|
+| 低 | 有通道时直接跑；无通道时进面板 | `id` `getprop` `ls` `df` `dumpsys battery` `pm list packages` `cmd wifi status` |
+| 中 | 同低风险，但提示可能读到隐私 | `logcat` `dumpsys activity/window/package` 读存储、`pm install`、`am start` |
+| 高 | 永远需要面板逐条批准 | `rm` `pm uninstall/clear` `settings put` `am force-stop` `screencap` `input` `curl/wget/nc` `su` `chmod` `content`/`sqlite3` `kill`/`reboot`/`date -s` |
 
-- 顶部风险条：按当前授权状态给出风险等级
-- 状态 / 授权范围 / 剩余 / 守护 PID / 排队 / 本次执行
-- 「时间 / 命令」：最近 5 条审计
-- 按钮：申请一次 · 申请对话 · 刷新 · 自检 · 关闭通道（1 秒内掐断）
+判断口径：能不能改（写）、能不能看到你的东西（读全盘 / 截屏 / 日志）、能不能拿出去（联网）。
 
-**工具**：`adb_shell(command, description, timeout_ms)`
+## 工具与显示
+
+`adb_shell(command, description, timeout_ms)`：
 
 ```
 [ADB·uid2000 · exit 0]
 设备 <型号> · Android 17 · SDK 37
 ```
 
-调用行带风险等级：`ADB·[低] getprop ro.product.model`，结果另有一行迷你卡：
-`ADB·uid2000 · [低·只读查询或常规命令] exit 0 · …`
-
-## 风险分级
-
-关键词匹配，用于提醒，不是沙箱。
-
-| 等级 | 行为 | 例子 |
-|---|---|---|
-| 低 | 直接跑 | `id` `getprop` `ls` `df` `dumpsys battery` `pm list packages` `cmd wifi status` |
-| 中 | 直接跑，但可能读到隐私 | `logcat` `dumpsys activity/window/package` 读/打包 `/sdcard/DCIM`、`Download`、`pm install`、`am start` |
-| 高 | **「本次对话」授权下直接拒跑**，只能在「单次」授权下执行 | `rm` `pm uninstall/clear` `settings put` `am force-stop` `screencap` `input` `curl/wget/nc` `su` `chmod` `content`/`sqlite3` `kill`/`reboot`/`date -s` |
-
-判断口径就三件事：能不能改（写）、能不能看到你的东西（读全盘 / 截屏 / 日志）、能不能拿出去（联网）。
+调用行带等级：`ADB·[低] getprop ro.product.model`。迷你结果卡同时带等级和原因。
 
 ## 审计
 
-- `/sdcard/Download/DSH-Go/shq/log`：每条命令一行 `<时间戳> <请求 id> <退出码> <命令前 80 字节>`
-- 被拒的命令不进日志（因为压根没发到设备）
-- 面板「时间 / 命令」表显示最近 5 条，失败带 `✕`
+- `/sdcard/Download/DSH-Go/shq/log`：每条已执行命令一行 `<时间戳> <请求 id> <退出码> <命令前 80 字节>`。
+- 被拒绝或仍在等待的命令不会进入执行日志。
+- 面板「时间 / 命令」显示最近 5 条，失败带 `✕`。
 
 ## 目录结构
 
 ```
 /sdcard/Download/DSH-Go/shq/
-├── daemon.sh   守护脚本（引擎启动时自动重写成当前版本）
+├── daemon.sh   守护脚本（插件加载时自动重写）
 ├── in/         待执行请求 *.sh
 ├── out/        输出，只保留最近 20 个
 ├── status/     alive 心跳 · mode 模式与到期 · pid · stop 停止标记 · busy
-├── log         审计
-└── ...
+└── log         审计
 ```
 
-环境变量 `SHQ_DIR` 可以换这个根目录（测试用）。
+环境变量 `SHQ_DIR` 可换根目录（测试用）。`bin/shq` 是命令行辅助工具：`shq 'id -u'`；没有已启动通道时返回 126，它本身不发起审批。
 
 ## 已知限制
 
-- 风险分级是关键词匹配：`$(echo cm'd wifi set-wifi-enabled 0)` 这种拼字符串就绕过，别当拦截器用
-- 守护挂在 Shizuku 上：关掉 Shizuku 的 shell、重启手机，都要重新拉起（面板点「申请一次」即可）
-- 每条命令约 1 秒延迟（守护 1 秒一轮询）
-- 审计日志按 80 字节截断，中文可能被切成半个字
-- 单条命令没有独立超时：一条挂住的命令会堵住队列，直到它自己结束
+- 风险分级是关键词匹配，拼字符串可能绕过；真正的授权闸是“没有守护就没有执行者 + 官方工具统一接管”。
+- 启动守护依赖 App 手机桥；手机桥被别的手机操作占用时，启动会失败，需要稍后重试。
+- 重启手机、关掉 Shizuku shell 或通道到期后，需要重新启动。
+- 每条命令约 1 秒队列延迟；单条命令没有独立硬超时，挂住的命令会堵住后续队列。
+- 审计摘要按 80 字节截断，中文可能切成半个字。
 
 ## 开发
 
 ```sh
-node test/smoke.mjs      # 35 项离线检查：授权闸、风险分级、面板数据、守护脚本语法
-node ~/.dsh/skills/dsh-go-plugin/kit/bin/check.mjs . --load   # 插件清单与视图检查
+node test/smoke.mjs           # 36 项：授权、风险、面板数据、守护脚本
+node --test test/approval.mjs # 4 项：面板直批、高风险单批、官方工具接管、拒绝
+node ~/.dsh/skills/dsh-go-plugin/kit/bin/check.mjs . --load
 ```
 
-`bin/shq` 是给人和 Agent 用的命令行小工具：`shq 'id -u'`，没有授权时返回 126。
+`lib/phone.js` 只负责面板批准后的守护启动；普通命令不会走它。
