@@ -48,19 +48,29 @@ async function load (dir, mode) {
     logger: { warn: () => {} },
     inject: (deps, cb) => cb({
       ...ctx,
-      tools: { register: (tool) => tools.push(tool), guard: (fn) => { hooks.guard = fn } },
+      tools: toolsApi,
       dshGo: { panel: (id, def) => { panels[id] = def } },
     }),
     on: (name, fn) => { hooks[name] = fn },
   }
   const launches = []
+  const officialLaunches = []
+  const toolsApi = {
+    register: (tool) => tools.push(tool),
+    guard: (fn) => { hooks.guard = fn },
+    execute: async (input) => {
+      officialLaunches.push(input)
+      writeGrant(dir, input.calls[0].arguments.includes(' ttl ') ? 'ttl' : 'once')
+      return { results: [{ result: { isError: false, content: [{ type: 'text', text: '{"exitCode":0}' }] } }] }
+    },
+  }
   const phoneShell = async (command) => {
     launches.push(command)
     writeGrant(dir, command.includes(' ttl ') ? 'ttl' : 'once')
     return { ok: true, text: 'pid=4242' }
   }
   mod.register(ctx, { phoneShell })
-  return { tool: tools[0], panel: panels['shell-panel'], hooks, launches }
+  return { tool: tools[0], panel: panels['shell-panel'], hooks, launches, officialLaunches }
 }
 
 function pendingOf (panel) {
@@ -73,7 +83,7 @@ test('未授权命令进入面板审批，批准后只执行这一条', async ()
   const dir = queue(null)
   const daemon = fakeDaemon(dir)
   try {
-    const { tool, panel, launches } = await load(dir)
+    const { tool, panel, officialLaunches } = await load(dir)
     const pending = tool.execute({ command: 'id -u', description: 'x' }, { signal: new AbortController().signal })
     await new Promise((resolve) => setTimeout(resolve, 50))
     const snapshot = pendingOf(panel)
@@ -82,12 +92,13 @@ test('未授权命令进入面板审批，批准后只执行这一条', async ()
     assert.equal(daemon.executed.length, 0)
     const effect = await panel.actions['approve-once']({}, { value: { request: snapshot.pendingId }, locale: 'zh-CN' })
     assert.equal(effect.toast.includes('批准'), true)
+    assert.deepEqual(effect.patch?.approvalChildren, [], '批准后整组审批卡片立即移除')
     const result = await pending
     assert.equal(result.code, 0)
     assert.match(result.output, /fake:id -u/)
     assert.deepEqual(daemon.executed, ['id -u\n'])
-    assert.equal(launches.length, 1)
-    assert.match(launches[0], /daemon\.sh once/)
+    assert.equal(officialLaunches.length, 1)
+    assert.match(officialLaunches[0].calls[0].arguments, /daemon\.sh once/)
   } finally { daemon.stop() }
 })
 
@@ -114,7 +125,7 @@ test('官方 android_shell 不直达手机桥，共用面板审批', async () =>
   const dir = queue(null)
   const daemon = fakeDaemon(dir)
   try {
-    const { panel, hooks, launches } = await load(dir)
+    const { panel, hooks, officialLaunches } = await load(dir)
     let officialCalled = 0
     const next = async () => { officialCalled += 1; throw new Error('不应直达官方工具') }
     const exec = {
@@ -133,7 +144,7 @@ test('官方 android_shell 不直达手机桥，共用面板审批', async () =>
     assert.equal(officialCalled, 0)
     assert.equal(result.isError, false)
     assert.match(result.content[0].text, /fake:pm list packages -3/)
-    assert.equal(launches.length, 1)
+    assert.equal(officialLaunches.length, 1)
   } finally { daemon.stop() }
 })
 
@@ -150,6 +161,24 @@ test('真实按钮不带 value 时也批准当前显示的请求', async () => {
     const result = await pending
     assert.equal(result.code, 0)
     assert.deepEqual(daemon.executed, ['logcat -b crash -d -t 200\n'])
+  } finally { daemon.stop() }
+})
+
+test('启动通道复用原对话官方执行链，不走裸手机桥', async () => {
+  const dir = queue(null)
+  const daemon = fakeDaemon(dir)
+  try {
+    const { tool, panel, launches, officialLaunches } = await load(dir)
+    const agent = { id: 'demo-agent' }
+    const pending = tool.execute({ command: 'id -u', description: 'x' }, { signal: new AbortController().signal, agent })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const snapshot = pendingOf(panel)
+    await panel.actions['approve-once']({}, { value: { request: snapshot.pendingId }, locale: 'zh-CN' })
+    await pending
+    assert.equal(officialLaunches.length, 1)
+    assert.equal(officialLaunches[0].agent, agent)
+    assert.equal(officialLaunches[0].calls[0].name, 'mcp__phone__android_shell')
+    assert.equal(launches.length, 0)
   } finally { daemon.stop() }
 })
 
