@@ -40,7 +40,7 @@ dsh-go 手机原生插件：借 Shizuku 提供 **uid=2000(shell)** 的 Android �
 | 单次 | `sh daemon.sh once` | 1 条，跑完守护退出 |
 | 本次对话 | `sh daemon.sh ttl 1800` | 30 分钟内低/中风险；高风险仍逐条批准 |
 
-面板也可直接点「启动单次 / 启动对话」先开通道。点「关闭通道」写入 `status/stop`，约 1 秒停止。
+有待审批命令时，点「仅批准此条 / 对话内允许」会自动启动所需通道，不用预先启动。点「关闭通道」写入 `status/stop`，约 1 秒停止。
 
 ## 风险分级
 
@@ -96,7 +96,7 @@ dsh-go 手机原生插件：借 Shizuku 提供 **uid=2000(shell)** 的 Android �
 
 ```sh
 node test/smoke.mjs           # 36 项：授权、风险、面板数据、守护脚本
-node --test test/approval.mjs # 4 项：面板直批、高风险单批、官方工具接管、拒绝
+node --test test/approval.mjs # 5 项：面板直批、高风险单批、官方接管、无参数按钮、拒绝
 node ~/.dsh/skills/dsh-go-plugin/kit/bin/check.mjs . --load
 ```
 

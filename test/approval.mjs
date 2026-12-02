@@ -137,6 +137,22 @@ test('官方 android_shell 不直达手机桥，共用面板审批', async () =>
   } finally { daemon.stop() }
 })
 
+test('真实按钮不带 value 时也批准当前显示的请求', async () => {
+  const dir = queue(null)
+  const daemon = fakeDaemon(dir)
+  try {
+    const { tool, panel } = await load(dir)
+    const pending = tool.execute({ command: 'logcat -b crash -d -t 200', description: 'x' }, { signal: new AbortController().signal })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    // App 的字符串 action 不会附送 event.value；此前这里被误报成“已过期”
+    const effect = await panel.actions['approve-once']({}, { locale: 'zh-CN' })
+    assert.equal(effect.toast.includes('过期'), false, effect.toast)
+    const result = await pending
+    assert.equal(result.code, 0)
+    assert.deepEqual(daemon.executed, ['logcat -b crash -d -t 200\n'])
+  } finally { daemon.stop() }
+})
+
 test('拒绝后命令不执行，也不启动通道', async () => {
   const dir = queue(null)
   const daemon = fakeDaemon(dir)
