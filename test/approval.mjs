@@ -37,7 +37,7 @@ function fakeDaemon (dir) {
   return { executed, stop: () => clearInterval(timer) }
 }
 
-async function load (dir, mode) {
+async function load (dir, onQuestion) {
   process.env.SHQ_DIR = dir
   const mod = await import(`../lib/index.js?approval=${++serial}`)
   assert.equal(typeof mod.register, 'function', '插件应导出可注入手机桥的 register()')
@@ -49,12 +49,21 @@ async function load (dir, mode) {
     inject: (deps, cb) => cb({
       ...ctx,
       tools: toolsApi,
+      userQuestions,
       dshGo: { panel: (id, def) => { panels[id] = def } },
     }),
     on: (name, fn) => { hooks[name] = fn },
   }
   const launches = []
   const officialLaunches = []
+  const questions = []
+  const userQuestions = {
+    ask: async (request) => {
+      questions.push(request)
+      if (onQuestion) return onQuestion(request)
+      return new Promise(() => {})
+    },
+  }
   const toolsApi = {
     register: (tool) => tools.push(tool),
     guard: (fn) => { hooks.guard = fn },
@@ -70,7 +79,7 @@ async function load (dir, mode) {
     return { ok: true, text: 'pid=4242' }
   }
   mod.register(ctx, { phoneShell })
-  return { tool: tools[0], panel: panels['shell-panel'], hooks, launches, officialLaunches }
+  return { tool: tools[0], panel: panels['shell-panel'], hooks, launches, officialLaunches, questions }
 }
 
 function pendingOf (panel) {
@@ -84,7 +93,7 @@ test('未授权命令进入面板审批，批准后只执行这一条', async ()
   const daemon = fakeDaemon(dir)
   try {
     const { tool, panel, officialLaunches } = await load(dir)
-    const pending = tool.execute({ command: 'id -u', description: 'x' }, { signal: new AbortController().signal })
+    const pending = tool.execute({ command: 'id -u', description: 'x' }, { signal: new AbortController().signal, agent: {} })
     await new Promise((resolve) => setTimeout(resolve, 50))
     const snapshot = pendingOf(panel)
     assert.equal(snapshot.pendingRisk, '低')
@@ -107,7 +116,7 @@ test('高风险在对话授权下仍需面板单独批准', async () => {
   const daemon = fakeDaemon(dir)
   try {
     const { tool, panel, launches } = await load(dir)
-    const pending = tool.execute({ command: 'screencap -p /sdcard/a.png', description: 'x' }, { signal: new AbortController().signal })
+    const pending = tool.execute({ command: 'screencap -p /sdcard/a.png', description: 'x' }, { signal: new AbortController().signal, agent: {} })
     await new Promise((resolve) => setTimeout(resolve, 50))
     const snapshot = pendingOf(panel)
     assert.equal(snapshot.pendingRisk, '高')
@@ -153,7 +162,7 @@ test('真实按钮不带 value 时也批准当前显示的请求', async () => {
   const daemon = fakeDaemon(dir)
   try {
     const { tool, panel } = await load(dir)
-    const pending = tool.execute({ command: 'logcat -b crash -d -t 200', description: 'x' }, { signal: new AbortController().signal })
+    const pending = tool.execute({ command: 'logcat -b crash -d -t 200', description: 'x' }, { signal: new AbortController().signal, agent: {} })
     await new Promise((resolve) => setTimeout(resolve, 50))
     // App 的字符串 action 不会附送 event.value；此前这里被误报成“已过期”
     const effect = await panel.actions['approve-once']({}, { locale: 'zh-CN' })
@@ -182,12 +191,36 @@ test('启动通道复用原对话官方执行链，不走裸手机桥', async ()
   } finally { daemon.stop() }
 })
 
+test('待审批通过原生提问卡批准并只执行一次', async () => {
+  const dir = queue(null)
+  const daemon = fakeDaemon(dir)
+  try {
+    const { tool, questions } = await load(dir, (request) => ({
+      answers: [{ id: request.questions[0].id, selected: ['仅批准此条'] }],
+    }))
+    const pending = tool.execute(
+      { command: 'logcat -b crash -d -t 50', description: 'x' },
+      { signal: new AbortController().signal, agent: {} },
+    )
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    assert.equal(questions.length, 1, '应创建原生审批提问')
+    assert.equal(questions[0].questions[0].header, 'ADB 中风险')
+    assert.deepEqual(
+      questions[0].questions[0].options.map((option) => option.label),
+      ['仅批准此条', '对话内允许（30 分钟）', '拒绝'],
+    )
+    const result = await pending
+    assert.equal(result.code, 0)
+    assert.deepEqual(daemon.executed, ['logcat -b crash -d -t 50\n'])
+  } finally { daemon.stop() }
+})
+
 test('拒绝后命令不执行，也不启动通道', async () => {
   const dir = queue(null)
   const daemon = fakeDaemon(dir)
   try {
     const { tool, panel, launches } = await load(dir)
-    const pending = tool.execute({ command: 'id -u', description: 'x' }, { signal: new AbortController().signal })
+    const pending = tool.execute({ command: 'id -u', description: 'x' }, { signal: new AbortController().signal, agent: {} })
     await new Promise((resolve) => setTimeout(resolve, 50))
     const snapshot = pendingOf(panel)
     await panel.actions.reject({}, { value: { request: snapshot.pendingId }, locale: 'zh-CN' })
