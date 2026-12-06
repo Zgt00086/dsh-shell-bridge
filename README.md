@@ -65,6 +65,17 @@ dsh-go 手机原生插件：借 Shizuku 提供 **uid=2000(shell)** 的 Android �
 
 调用行带等级：`ADB·[低] getprop ro.product.model`。迷你结果卡同时带等级和原因。
 
+## 后台提醒
+
+有待审批命令时会同时走两条提醒通道：
+
+- DSH 原生「向你提问」通知；
+- 宠物悬浮气泡（只有「知道了」，不授予权限）。
+
+**唯一批准/拒绝入口：主界面侧边栏 → 插件 → Shell 桥。** 通知和气泡只负责提醒；在气泡里点「知道了」不会执行命令。面板处理后，关联气泡会撤销。
+
+需要在系统里允许 DSH Go 通知；宠物气泡还需要在 `设置 › 宠物` 打开 **App 外显示**。原生提问服务不可用时退回普通系统通知。灵动岛是否展示由系统与 App 的手机操控功能决定，插件不直接控制。
+
 ## 审计
 
 - `/sdcard/Download/DSH-Go/shq/log`：每条已执行命令一行 `<时间戳> <请求 id> <退出码> <命令前 80 字节>`。
@@ -96,7 +107,7 @@ dsh-go 手机原生插件：借 Shizuku 提供 **uid=2000(shell)** 的 Android �
 
 ```sh
 node test/smoke.mjs           # 36 项：授权、风险、面板数据、守护脚本
-node --test test/approval.mjs # 6 项：面板直批、高风险单批、官方接管、无参数按钮、官方链启动、拒绝
+node --test test/approval.mjs # 9 项：面板直批、高风险单批、官方接管、无参数按钮、官方链启动、气泡仅提醒、失败回退、跳过、拒绝
 node ~/.dsh/skills/dsh-go-plugin/kit/bin/check.mjs . --load
 ```
 

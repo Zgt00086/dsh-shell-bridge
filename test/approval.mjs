@@ -57,9 +57,11 @@ async function load (dir, onQuestion) {
   const launches = []
   const officialLaunches = []
   const questions = []
+  const questionAborts = []
   const userQuestions = {
     ask: async (request) => {
       questions.push(request)
+      request.signal?.addEventListener('abort', () => questionAborts.push(request.questions[0].id), { once: true })
       if (onQuestion) return onQuestion(request)
       return new Promise(() => {})
     },
@@ -69,7 +71,9 @@ async function load (dir, onQuestion) {
     guard: (fn) => { hooks.guard = fn },
     execute: async (input) => {
       officialLaunches.push(input)
-      writeGrant(dir, input.calls[0].arguments.includes(' ttl ') ? 'ttl' : 'once')
+      if (input.calls[0].name === 'mcp__phone__android_shell') {
+        writeGrant(dir, input.calls[0].arguments.includes(' ttl ') ? 'ttl' : 'once')
+      }
       return { results: [{ result: { isError: false, content: [{ type: 'text', text: '{"exitCode":0}' }] } }] }
     },
   }
@@ -79,7 +83,7 @@ async function load (dir, onQuestion) {
     return { ok: true, text: 'pid=4242' }
   }
   mod.register(ctx, { phoneShell })
-  return { tool: tools[0], panel: panels['shell-panel'], hooks, launches, officialLaunches, questions }
+  return { tool: tools[0], panel: panels['shell-panel'], hooks, launches, officialLaunches, questions, questionAborts }
 }
 
 function pendingOf (panel) {
@@ -92,7 +96,7 @@ test('未授权命令进入面板审批，批准后只执行这一条', async ()
   const dir = queue(null)
   const daemon = fakeDaemon(dir)
   try {
-    const { tool, panel, officialLaunches } = await load(dir)
+    const { tool, panel, officialLaunches, questionAborts } = await load(dir)
     const pending = tool.execute({ command: 'id -u', description: 'x' }, { signal: new AbortController().signal, agent: {} })
     await new Promise((resolve) => setTimeout(resolve, 50))
     const snapshot = pendingOf(panel)
@@ -106,6 +110,7 @@ test('未授权命令进入面板审批，批准后只执行这一条', async ()
     assert.equal(result.code, 0)
     assert.match(result.output, /fake:id -u/)
     assert.deepEqual(daemon.executed, ['id -u\n'])
+    assert.deepEqual(questionAborts, [snapshot.pendingId], '处理后应撤销关联提问')
     assert.equal(officialLaunches.length, 1)
     assert.match(officialLaunches[0].calls[0].arguments, /daemon\.sh once/)
   } finally { daemon.stop() }
@@ -115,7 +120,7 @@ test('高风险在对话授权下仍需面板单独批准', async () => {
   const dir = queue('ttl')
   const daemon = fakeDaemon(dir)
   try {
-    const { tool, panel, launches } = await load(dir)
+    const { tool, panel, launches, questions } = await load(dir)
     const pending = tool.execute({ command: 'screencap -p /sdcard/a.png', description: 'x' }, { signal: new AbortController().signal, agent: {} })
     await new Promise((resolve) => setTimeout(resolve, 50))
     const snapshot = pendingOf(panel)
@@ -191,27 +196,63 @@ test('启动通道复用原对话官方执行链，不走裸手机桥', async ()
   } finally { daemon.stop() }
 })
 
-test('待审批通过原生提问卡批准并只执行一次', async () => {
+test('原生气泡只提醒不授权，仍需回面板批准', async () => {
   const dir = queue(null)
   const daemon = fakeDaemon(dir)
   try {
-    const { tool, questions } = await load(dir, (request) => ({
-      answers: [{ id: request.questions[0].id, selected: ['仅批准此条'] }],
+    const { tool, panel, questions } = await load(dir, (request) => ({
+      answers: [{ id: request.questions[0].id, selected: ['知道了'] }],
     }))
     const pending = tool.execute(
       { command: 'logcat -b crash -d -t 50', description: 'x' },
       { signal: new AbortController().signal, agent: {} },
     )
     await new Promise((resolve) => setTimeout(resolve, 60))
-    assert.equal(questions.length, 1, '应创建原生审批提问')
+    assert.equal(questions.length, 1, '应创建原生气泡提醒')
     assert.equal(questions[0].questions[0].header, 'ADB 中风险')
-    assert.deepEqual(
-      questions[0].questions[0].options.map((option) => option.label),
-      ['仅批准此条', '对话内允许（30 分钟）', '拒绝'],
-    )
+    assert.deepEqual(questions[0].questions[0].options.map((option) => option.label), ['知道了'])
+    assert.equal(daemon.executed.length, 0, '气泡回答后仍不执行')
+    const snapshot = pendingOf(panel)
+    await panel.actions['approve-once']({}, { value: { request: snapshot.pendingId }, locale: 'zh-CN' })
     const result = await pending
     assert.equal(result.code, 0)
     assert.deepEqual(daemon.executed, ['logcat -b crash -d -t 50\n'])
+  } finally { daemon.stop() }
+})
+
+test('提问服务失败时退回普通通知，审批继续等待', async () => {
+  const dir = queue(null)
+  const daemon = fakeDaemon(dir)
+  try {
+    const { tool, panel, officialLaunches } = await load(dir, () => { throw new Error('unavailable') })
+    const pending = tool.execute(
+      { command: 'id -u', description: 'x' },
+      { signal: new AbortController().signal, agent: {} },
+    )
+    await new Promise((resolve) => setTimeout(resolve, 70))
+    assert.equal(officialLaunches.some((call) => call.calls[0].name === 'mcp__phone__notify'), true)
+    assert.notEqual(pendingOf(panel).pendingId, '')
+    assert.equal(daemon.executed.length, 0)
+    await panel.actions.reject({}, { locale: 'zh-CN' })
+    const result = await pending
+    assert.match(result.error, /拒绝/)
+  } finally { daemon.stop() }
+})
+
+test('跳过提问不构成批准或拒绝', async () => {
+  const dir = queue(null)
+  const daemon = fakeDaemon(dir)
+  try {
+    const { tool, panel } = await load(dir, (request) => ({
+      answers: [{ id: request.questions[0].id, selected: [] }],
+    }))
+    void tool.execute(
+      { command: 'id -u', description: 'x' },
+      { signal: new AbortController().signal, agent: {} },
+    )
+    await new Promise((resolve) => setTimeout(resolve, 70))
+    assert.notEqual(pendingOf(panel).pendingId, '')
+    assert.equal(daemon.executed.length, 0)
   } finally { daemon.stop() }
 })
 
